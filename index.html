@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>A Slow WordPress: Find and Fix It | Demo</title>
+  <link rel="icon" href="data:,">
+  <link rel="canonical" href="https://blog.zimin.dev/wordpress-slow-site-queries-transients-object-cache/">
+  <style>
+    /* demo page: background, font and form controls */
+    :root { color-scheme: dark; }
+    *, *::before, *::after { box-sizing: border-box; }
+    body { margin: 0; padding: 24px; font: 1rem/1.5 system-ui, sans-serif; color: #e6edf3; background: #0d1117; }
+    a { color: #79c0ff; }
+    code { padding: 2px 6px; background: #21262d; border-radius: 5px; }
+    button { padding: 11px 20px; font: inherit; color: #fff; background: #1f6feb; border: 0; border-radius: 10px; cursor: pointer; }
+    input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"]), select, textarea { padding: 10px 12px; font: inherit; border: 2px solid #484f58; border-radius: 10px; }
+  </style>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<label for="code">Change the code and press Run (or Ctrl+Enter). Helpers of this demo: demo()</label>
+<textarea id="code" rows="16" spellcheck="false" autocapitalize="off">&lt;?php
+function measure(string $name, callable $code): void
+{
+    global $wpdb;
+    wp_cache_flush();
+    get_option('siteurl');
+    $queries = $wpdb-&gt;num_queries;
+    $time = microtime(true);
+    $result = $code();
+    printf("%-26s %3d queries  %5.1f ms  %s\n", $name, $wpdb-&gt;num_queries - $queries, (microtime(true) - $time) * 1000, $result);
+}
+
+demo(function () {
+    foreach (range(1, 60) as $n) {
+        $id = wp_insert_post(['post_title' =&gt; "Pizza $n", 'post_status' =&gt; 'publish', 'post_category' =&gt; [2 + $n % 3]]);
+        update_post_meta($id, 'price', 100 + $n);
+    }
+    global $wpdb;
+
+    // ❌ a query for each post
+    measure('One by one', function () use ($wpdb) {
+        $sum = 0;
+        foreach ($wpdb-&gt;get_col("SELECT ID FROM $wpdb-&gt;posts WHERE post_type = 'post' AND post_status = 'publish'") as $id) {
+            $sum += (int) get_post_meta($id, 'price', true);
+        }
+        return $sum;
+    });
+
+    // ✅ WP_Query loads posts and their fields with a few queries
+    measure('WP_Query', function () {
+        $posts = get_posts(['numberposts' =&gt; 100]);
+        return array_sum(array_map(fn ($p) =&gt; (int) get_post_meta($p-&gt;ID, 'price', true), $posts));
+    });
+
+    // ✅✅ the result is remembered for an hour
+    $cached = function () {
+        $sum = get_transient('pizza_sum');
+        if ($sum === false) {
+            $posts = get_posts(['numberposts' =&gt; 100]);
+            $sum = array_sum(array_map(fn ($p) =&gt; (int) get_post_meta($p-&gt;ID, 'price', true), $posts));
+            set_transient('pizza_sum', $sum, HOUR_IN_SECONDS);
+        }
+        return $sum;
+    };
+    measure('Transient, first time', $cached);
+    measure('Transient, second time', $cached);
+
+    // what is loaded on EVERY page
+    update_option('old_plugin_log', str_repeat('forgotten data ', 20000), true);
+    echo "\nThe heaviest autoloaded options:\n";
+    foreach ($wpdb-&gt;get_results("SELECT option_name, LENGTH(option_value) size FROM $wpdb-&gt;options
+        WHERE autoload IN ('yes', 'on', 'auto', 'auto-on') ORDER BY size DESC LIMIT 3") as $row) {
+        printf("  %-20s %d KB\n", $row-&gt;option_name, $row-&gt;size / 1024);
+    }
+});</textarea>
+<button type="button" id="run">▶ Run</button>
+<span id="status" role="status">A saved result. Run downloads PHP and WordPress (8 MB)</span>
+<pre id="output" tabindex="0">
+One by one                  66 queries  264.0 ms  8960
+WP_Query                     5 queries   85.0 ms  8960
+Transient, first time        8 queries   95.0 ms  8960
+Transient, second time       1 queries    3.0 ms  8960
+
+The heaviest autoloaded options:
+  old_plugin_log       292 KB
+  rewrite_rules        8 KB
+  wp_user_roles        3 KB
+</pre>
+  <script src="script.js"></script>
+</body>
+</html>
